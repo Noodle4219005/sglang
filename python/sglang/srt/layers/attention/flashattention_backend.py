@@ -227,6 +227,8 @@ class FlashAttentionBackend(AttentionBackend):
     # metadata guard readable on instances built with __new__ (test stubs).
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
     _draft_kv_ring: Optional[DFlashDraftKVRing] = None
+    # Verified bit-exact against sgl_fa3's mha_fwd; other FA3 builds opt in.
+    precompute_verify_scheduler_metadata: bool = True
     _ring_page_cols: Optional[torch.Tensor] = None
 
     # Chunked-prefix attention reads the stable ForwardBatch cu-seqlens and
@@ -551,9 +553,9 @@ class FlashAttentionBackend(AttentionBackend):
         )
 
     def _compute_scheduler_metadata(
-        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q
+        self, batch_size, max_seq_len_k, cache_seqlens, cu_seqlens_q, max_seqlen_q=1
     ):
-        """Compute FA3 scheduler metadata for decode.
+        """Compute FA3 scheduler metadata for decode and target verify.
 
         Returns the scheduler_metadata tensor, or None if not applicable.
         """
@@ -566,10 +568,11 @@ class FlashAttentionBackend(AttentionBackend):
         if self.fa3_upgrades_to_fa4:
             return None
         # Always use window_size=(-1, -1) because scheduler_metadata is only
-        # consumed by non-SWA layers (SWA layers skip it in forward_decode).
+        # consumed by non-SWA layers (SWA layers skip it in forward_decode and
+        # forward_extend).
         return self._get_scheduler_metadata(
             batch_size=batch_size,
-            max_seqlen_q=1,
+            max_seqlen_q=max_seqlen_q,
             max_seqlen_k=max_seq_len_k,
             num_heads=self.num_attention_heads,
             num_heads_k=self.num_kv_heads,
@@ -581,6 +584,43 @@ class FlashAttentionBackend(AttentionBackend):
             causal=True,
             has_softcap=self.has_softcap,
             num_splits=self.num_splits,
+        )
+
+    def _compute_verify_scheduler_metadata(self, metadata, batch_size):
+        """Compute FA3 scheduler metadata for a topk<=1 target verify batch.
+
+        For a paged KV cache mha_fwd plans on max_seqlen_k = page-table width
+        x page size, not on the live max length, so plan on the same value:
+        the precomputed split plan is then the one each layer would build.
+        mha_fwd also plans on total_q = q.shape[0], which the metadata call
+        takes as batch_size * max_seqlen_q: ragged verify batches are left
+        unplanned, and forward_extend checks the query rows.
+        """
+        if not self.precompute_verify_scheduler_metadata:
+            return None
+        return self._compute_scheduler_metadata(
+            batch_size,
+            metadata.page_table.shape[1] * self.page_size,
+            metadata.cache_seqlens_int32,
+            metadata.cu_seqlens_q,
+            metadata.max_seq_len_q,
+        )
+
+    def _layer_matches_scheduler_metadata(self, layer, q, key_cache) -> bool:
+        """Whether mha_fwd would plan this layer's verify call with the same
+        heads, head dims, dtype, page size, softcap and split count as
+        _compute_scheduler_metadata."""
+        return (
+            layer.num_splits is None
+            and layer.pack_gqa is None
+            and layer.tp_q_head_num == self.num_attention_heads
+            and layer.tp_k_head_num == self.num_kv_heads
+            and layer.head_dim == self.head_dim
+            and layer.v_head_dim == self.head_dim
+            and q.dtype == self.kv_cache_dtype
+            and key_cache.shape[1] == self.page_size
+            and (layer.logit_cap is not None and layer.logit_cap > 0)
+            == self.has_softcap
         )
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
@@ -694,6 +734,19 @@ class FlashAttentionBackend(AttentionBackend):
                 swa_v2p=None if swa is None else swa.read_mapping(),
                 zero_tail=True,
             )
+            return
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and self.topk <= 1
+            and forward_batch.ragged_verify_layout is None
+        ):
+            # Plan inside the verify graph: every replay re-plans from the
+            # lengths it was just given, into the graph's own memory.
+            bs = forward_batch.batch_size
+            metadata = self.target_verify_metadata[bs]
+            sched = self._compute_verify_scheduler_metadata(metadata, bs)
+            if sched is not None:
+                metadata.scheduler_metadata = sched
             return
         # Single-CG has no Python between steps, so one capturable kernel updates
         # the persistent metadata.
@@ -1832,6 +1885,17 @@ class FlashAttentionBackend(AttentionBackend):
             self._fill_ring_page_table(forward_batch.req_pool_indices, page_table)
             metadata.page_table = page_table
 
+        # Precompute FA3 scheduler metadata for target verify once the page
+        # table has its final width, which the plan depends on.
+        if (
+            forward_batch.forward_mode.is_target_verify()
+            and self.topk <= 1
+            and forward_batch.ragged_verify_layout is None
+        ):
+            metadata.scheduler_metadata = self._compute_verify_scheduler_metadata(
+                metadata, batch_size
+            )
+
         self.forward_metadata = metadata
 
     def get_paged_mha_kv_cache(
@@ -2460,6 +2524,25 @@ class FlashAttentionBackend(AttentionBackend):
                 # wrapper does not take the argument.
                 if forward_max_seqlen_k is not None:
                     kwargs["max_seqlen_k"] = forward_max_seqlen_k
+                # Target verify reuses the per-forward FA3 scheduler metadata
+                # only when this call has exactly the inputs it was planned on.
+                sched_meta = None
+                if (
+                    metadata.scheduler_metadata is not None
+                    and forward_batch.forward_mode.is_target_verify()
+                    and ver == 3
+                    and page_table is metadata.page_table
+                    and cache_seqlens is metadata.cache_seqlens_int32
+                    and cu_seqlens_q is metadata.cu_seqlens_q
+                    and causal
+                    and window_size == (-1, -1)
+                    and not use_local_attn
+                    and not use_cascade_attn
+                    and forward_num_splits == self.num_splits
+                    and q.shape[0] == (cu_seqlens_q.shape[0] - 1) * max_seqlen_q
+                    and self._layer_matches_scheduler_metadata(layer, q, key_cache)
+                ):
+                    sched_meta = metadata.scheduler_metadata
                 result = self.flash_attn_with_kvcache(
                     q=q,
                     k_cache=key_cache,
@@ -2475,6 +2558,7 @@ class FlashAttentionBackend(AttentionBackend):
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=forward_num_splits,
+                    scheduler_metadata=sched_meta,
                     out=_fa_out,
                     **kwargs,
                     ver=ver,
