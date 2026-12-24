@@ -848,7 +848,10 @@ class TpModelWorker(BaseTpWorker):
                 self._maybe_finalize_elastic_cuda_graph_scale()
                 return batch_result
 
-            if not forward_batch.is_prefill_only:
+            if (
+                not forward_batch.is_prefill_only
+                and forward_batch.kv_only_layer_id is None
+            ):
                 uncommitted_output_ids = None
                 if self._samples_behind_barrier(batch, forward_batch):
                     pending_output_ids = self.sampling_barrier()
@@ -863,7 +866,7 @@ class TpModelWorker(BaseTpWorker):
                     uncommitted_output_ids=uncommitted_output_ids,
                 )
             else:
-                # For prefill-only requests, create dummy token IDs on CPU
+                # For prefill-only requests and KV-only chunks, create dummy token IDs
                 # The size should match the batch size (number of sequences), not total tokens
                 batch_result.next_token_ids = torch.zeros(
                     len(forward_batch.seq_lens),

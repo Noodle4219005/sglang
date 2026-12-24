@@ -19,7 +19,7 @@ from sglang.srt.layers.layer_boundary import (
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.qk_norm import apply_qk_norm_rope, can_use_jit_qk_norm_rope
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -531,6 +531,8 @@ class Qwen3Attention(nn.Module):
             k = k.to(torch.bfloat16)
 
         attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
+        if attn_output is None:
+            return None
         output, _ = self.o_proj(attn_output)
         return output
 
@@ -695,6 +697,10 @@ class Qwen3DecoderLayer(nn.Module):
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
+            if hidden_states is None:
+                # KV-only prefill: nothing reads the rest of this last layer.
+                residual_batch.clear(forward_batch)
+                return None
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
@@ -763,6 +769,8 @@ class Qwen3Model(Qwen2Model):
                 if i in self.layers_to_capture
                 else None,
             )
+        if hidden_states is None:
+            return None
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)
         hidden_states = residual_batch.final_norm(
@@ -776,6 +784,7 @@ class Qwen3Model(Qwen2Model):
 class Qwen3ForCausalLM(nn.Module):
     # Startup weight-loading overlap; a subclass does not inherit it.
     supports_startup_weight_overlap = True
+    supports_kv_only_prefill = True
 
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
@@ -852,6 +861,8 @@ class Qwen3ForCausalLM(nn.Module):
             input_embeds,
             pp_proxy_tensors=pp_proxy_tensors,
         )
+        if forward_batch.kv_only_layer_id is not None:
+            return LogitsProcessorOutput(next_token_logits=None)
 
         aux_hidden_states = None
         if self.capture_aux_hidden_states:

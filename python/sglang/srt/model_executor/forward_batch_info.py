@@ -690,6 +690,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # True for synthetic capture batches; init_new snapshots real request ranges.
     # Running decode rows do not complete a prefill.
     contains_last_prefill_chunk: bool = True
+    # The last layer's id when this forward only fills the KV cache: that layer
+    # stores its K/V and nothing after it runs. See kv_only_prefill.py.
+    kv_only_layer_id: Optional[int] = None
     # Per-request completion of an extend (including resumed/retracted prompts).
     # None for decode and synthetic capture batches. Running decode requests in
     # a mixed batch also end at a prediction boundary.

@@ -389,7 +389,10 @@ class BreakableCUDAGraph:
         self._hicache_graph_events = hicache_graph_events
         self._hicache_wait_nodes = []
 
-    def replay(self) -> None:
+    def replay(self, *, stop_at_last_break: bool = False) -> None:
+        """Replay the segments and the breaks between them. With
+        ``stop_at_last_break`` the segment after the last break does not run."""
+        segments = self._segments[:-1] if stop_at_last_break else self._segments
         stream = get_device_module().current_stream()
         token = _current_stream_var.set(stream)
         try:
@@ -397,7 +400,7 @@ class BreakableCUDAGraph:
                 self._hicache_graph_events.bind(
                     self._segments, self._hicache_wait_nodes
                 )
-            for i, seg in enumerate(self._segments):
+            for i, seg in enumerate(segments):
                 seg.replay()
                 if i < len(self._break_fns):
                     self._break_fns[i]()

@@ -1571,6 +1571,35 @@ class FlashInferAttnBackend(AttentionBackend):
     def get_cuda_graph_seq_len_fill_value(self):
         return 1
 
+    @property
+    def supports_kv_only_extend(self) -> bool:
+        # A subclass may store K/V another way (TRT-LLM fuses the FP8 store).
+        return (
+            type(self) is FlashInferAttnBackend
+            and not self.prefill_uses_dequant_workspace
+        )
+
+    def store_extend_kv(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        self.kv_layers.layer(layer.layer_id).store(
+            layer,
+            KVWriteLoc.for_layer(
+                forward_batch,
+                layer,
+                window_locs=window_write_locs(
+                    self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                ),
+            ),
+            k,
+            v,
+            *self._kv_write_scales(layer),
+        )
+
     @debug_kernel_api
     def forward_extend(
         self,
@@ -1656,19 +1685,7 @@ class FlashInferAttnBackend(AttentionBackend):
         if not self.forward_metadata.use_ragged:
             if k is not None and save_kv_cache:
                 assert v is not None
-                self.kv_layers.layer(layer.layer_id).store(
-                    layer,
-                    KVWriteLoc.for_layer(
-                        forward_batch,
-                        layer,
-                        window_locs=window_write_locs(
-                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
-                        ),
-                    ),
-                    k,
-                    v,
-                    *self._kv_write_scales(layer),
-                )
+                self.store_extend_kv(k, v, layer, forward_batch)
 
             causal = (
                 not layer.is_cross_attention
@@ -1756,19 +1773,7 @@ class FlashInferAttnBackend(AttentionBackend):
                 o, _ = _safe_merge_state(o1, s1, o2, s2)
 
             if save_kv_cache:
-                self.kv_layers.layer(layer.layer_id).store(
-                    layer,
-                    KVWriteLoc.for_layer(
-                        forward_batch,
-                        layer,
-                        window_locs=window_write_locs(
-                            self.runner_ids, self.forward_metadata.swa_out_cache_loc
-                        ),
-                    ),
-                    k,
-                    v,
-                    *self._kv_write_scales(layer),
-                )
+                self.store_extend_kv(k, v, layer, forward_batch)
 
         return o.view(-1, layer.tp_q_head_num * layer.head_dim)
 

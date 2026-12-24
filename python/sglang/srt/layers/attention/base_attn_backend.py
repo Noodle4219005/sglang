@@ -114,6 +114,8 @@ class AttentionBackend(ABC):
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    # Whether store_extend_kv() alone leaves the KV cache as forward_extend() does.
+    supports_kv_only_extend: bool = False
     supports_retained_recurrent_state: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
     max_window_sub_pools: int = 1
@@ -488,6 +490,16 @@ class AttentionBackend(ABC):
         **kwargs,
     ):
         """Run a forward for extend."""
+        raise NotImplementedError()
+
+    def store_extend_kv(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        """Store an extend's K/V without computing its attention."""
         raise NotImplementedError()
 
     def forward_mixed(

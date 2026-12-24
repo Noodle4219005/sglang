@@ -182,6 +182,7 @@ from sglang.srt.model_executor.graph_memory_usage import (
     replace_graph_time_usage,
 )
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
+from sglang.srt.model_executor.kv_only_prefill import resolve_kv_only_layer_id
 from sglang.srt.model_executor.model_runner_components import misc_utils
 from sglang.srt.model_executor.model_runner_components.attention_backend_setup import (
     build_attention_backends,
@@ -2571,6 +2572,9 @@ class ModelRunner:
             # padded token counts that graph eligibility and the collectives
             # depend on.
             self._prepare_eager_forward_batch(forward_batch)
+            forward_batch.kv_only_layer_id = resolve_kv_only_layer_id(
+                forward_batch, self
+            )
 
             # Deferred mamba COW/clear on the forward stream, before the extend
             # dispatch below reads the pool.

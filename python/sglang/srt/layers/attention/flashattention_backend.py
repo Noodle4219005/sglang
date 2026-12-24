@@ -2021,6 +2021,37 @@ class FlashAttentionBackend(AttentionBackend):
             return output.squeeze(1), lse.squeeze(-1).T, *rest
         return result
 
+    @property
+    def supports_kv_only_extend(self) -> bool:
+        # A subclass may store K/V another way.
+        return type(self) is FlashAttentionBackend and not (
+            self.use_mla or self.fa_skip_kv_cache or self.kv_cache_is_mxfp8
+        )
+
+    def store_extend_kv(
+        self,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        k_descale: Optional[torch.Tensor] = None,
+        v_descale: Optional[torch.Tensor] = None,
+    ) -> None:
+        self.kv_layers.layer(layer.layer_id).store(
+            layer,
+            KVWriteLoc.for_layer(
+                forward_batch,
+                layer,
+                window_locs=window_write_locs(
+                    self.runner_ids, self.forward_metadata.swa_out_cache_loc
+                ),
+            ),
+            k,
+            v,
+            k_descale if self.kv_cache_is_mxfp8 else layer.k_scale,
+            v_descale if self.kv_cache_is_mxfp8 else layer.v_scale,
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -2094,21 +2125,8 @@ class FlashAttentionBackend(AttentionBackend):
                         forward_batch, layer, k, v, window_locs=window_locs
                     )
                 else:
-                    k_scale = k_descale if self.kv_cache_is_mxfp8 else layer.k_scale
-                    v_scale = v_descale if self.kv_cache_is_mxfp8 else layer.v_scale
-                    self.kv_layers.layer(layer.layer_id).store(
-                        layer,
-                        KVWriteLoc.for_layer(
-                            forward_batch,
-                            layer,
-                            window_locs=window_write_locs(
-                                self.runner_ids, self.forward_metadata.swa_out_cache_loc
-                            ),
-                        ),
-                        k,
-                        v,
-                        k_scale,
-                        v_scale,
+                    self.store_extend_kv(
+                        k, v, layer, forward_batch, k_descale, v_descale
                     )
 
         # Use precomputed metadata across all layers

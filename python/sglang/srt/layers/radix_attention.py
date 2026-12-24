@@ -264,6 +264,12 @@ class RadixAttention(nn.Module):
             if return_lse:
                 return output.view(-1, self.tp_q_head_num, self.v_head_dim), lse
             return output
+        if forward_batch.kv_only_layer_id == self.layer_id:
+            if save_kv_cache:
+                get_attn_backend().resolve(forward_batch.forward_mode).store_extend_kv(
+                    k, v, self, forward_batch
+                )
+            return None
         real_num_tokens = padded_extend_real_tokens(q.shape[0], forward_batch)
         if real_num_tokens is not None:
             return _attention_on_real_rows(
@@ -299,6 +305,13 @@ class RadixAttention(nn.Module):
         restore_prefill_attention_state(self, forward_batch)
         n = forward_batch.global_num_token_non_padded_cpu
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens
+        if forward_batch.kv_only_layer_id == self.layer_id:
+            # The replay ends at this break, so nothing reads ``output``.
+            if save_kv_cache:
+                get_attn_backend().resolve(forward_batch.forward_mode).store_extend_kv(
+                    k[:kv_n], v[:kv_n], self, forward_batch
+                )
+            return
         cache_n = n
         n = attention_query_tokens(forward_batch, n)
         return_lse = bool(kwargs.get("return_lse") or forward_batch.mha_return_lse)

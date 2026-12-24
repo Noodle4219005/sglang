@@ -367,7 +367,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         if self._enable_hicache_event_capture and self._hicache_graph_events is None:
             wait_for_layer_loads(self._model_runner.token_to_kv_pool)
         with graph_pool_replay_scope():
-            self._graphs[shape_key].replay()
+            # A KV-only forward ends at the last layer's attention break.
+            self._graphs[shape_key].replay(
+                stop_at_last_break=static_forward_batch.kv_only_layer_id is not None
+            )
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
