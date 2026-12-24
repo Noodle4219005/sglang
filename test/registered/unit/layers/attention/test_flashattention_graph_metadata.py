@@ -78,7 +78,7 @@ def _fake_attention_module(name, *, with_scheduler_metadata=False):
     module.flash_attn_varlen_func = lambda: None
     module.flash_attn_with_kvcache = lambda: None
     if with_scheduler_metadata:
-        module.get_scheduler_metadata = lambda: None
+        module.get_scheduler_metadata = lambda *args, **kwargs: None
     return module
 
 

@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 class SailFlashAttentionBackend(FlashAttentionBackend):
     """FlashAttention backend running on the SAIL FA3 build."""
 
+    # The target-verify plan is only verified against sgl_fa3.
+    precompute_verify_scheduler_metadata = False
+
     def _init_flash_attention_functions(self, device_capability):
         if self.fa_impl_ver != 3:
             raise NotImplementedError(
