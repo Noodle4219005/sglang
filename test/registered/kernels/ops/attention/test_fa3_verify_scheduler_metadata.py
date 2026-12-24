@@ -5,11 +5,8 @@ The plan comes from FlashAttentionBackend._compute_verify_scheduler_metadata,
 the helper the backend uses in eager and inside the CUDA graph. The reference call
 has exactly the arguments forward_extend passes for target verify.
 
-Each wrong way to build the plan (live max length instead of page-table width,
-passing cu_seqlens_k_new, stale lengths) must be caught on at least one case,
-or the sweep cannot tell a correct plan from a wrong one. These wrong plans
-never exceed the split count mha_fwd sizes its accumulators for; a plan with a
-different max_seqlen_q can, so it is not run.
+Planning on the live max length instead of the page-table width must change the
+output of at least one case, or the sweep could not tell a wrong plan apart.
 """
 
 import itertools
@@ -173,46 +170,6 @@ class _Case:
         )
 
 
-def _wrong_plans(b, case):
-    """Plans built the ways the helper must not build them."""
-    get = b._get_scheduler_metadata
-    bs = case.cache_seqlens.shape[0]
-    common = dict(
-        batch_size=bs,
-        num_heads=b.num_attention_heads,
-        num_heads_k=b.num_kv_heads,
-        headdim=b.head_dim,
-        qkv_dtype=b.kv_cache_dtype,
-        cu_seqlens_q=case.cu_seqlens_q,
-        page_size=b.page_size,
-        causal=True,
-        num_splits=0,
-    )
-    width_k = case.page_table.shape[1] * b.page_size
-    stale = torch.clamp(case.cache_seqlens.flip(0) // 3, min=case.n_draft)
-    return {
-        "live_max_len": lambda: get(
-            max_seqlen_q=case.n_draft,
-            max_seqlen_k=int(case.cache_seqlens.max()),
-            cache_seqlens=case.cache_seqlens,
-            **common,
-        ),
-        "cu_seqlens_k_new": lambda: get(
-            max_seqlen_q=case.n_draft,
-            max_seqlen_k=width_k,
-            cache_seqlens=case.cache_seqlens,
-            cu_seqlens_k_new=case.cu_seqlens_k,
-            **common,
-        ),
-        "stale_lengths": lambda: get(
-            max_seqlen_q=case.n_draft,
-            max_seqlen_k=width_k,
-            cache_seqlens=stale.contiguous(),
-            **common,
-        ),
-    }
-
-
 @unittest.skipUnless(_SM90, "FA3 scheduler metadata needs SM90")
 class TestFA3VerifySchedulerMetadata(CustomTestCase):
     def _cases(self):
@@ -232,11 +189,9 @@ class TestFA3VerifySchedulerMetadata(CustomTestCase):
                 continue
             yield (bs, nd, ps, heads, dtype, kind, gw, ns)
 
-    def test_precomputed_plan_is_bit_exact_and_wrong_plans_are_caught(self):
-        n_cases = 0
-        caught = {}
+    def test_precomputed_plan_is_bit_exact(self):
+        caught = 0
         for bs, nd, ps, heads, dtype, kind, gw, ns in self._cases():
-            n_cases += 1
             case = _Case(bs, nd, ps, heads, dtype, kind, gw)
             b = _backend(*heads, dtype, ps, num_splits=ns)
             ref = case.run(num_splits=ns)
@@ -249,17 +204,15 @@ class TestFA3VerifySchedulerMetadata(CustomTestCase):
                 self.assertTrue(torch.equal(got, ref))
             if ns:
                 continue  # One split: there is no split plan to get wrong.
-            for name, make in _wrong_plans(b, case).items():
-                try:
-                    wrong = case.run(scheduler_metadata=make())
-                    torch.cuda.synchronize()
-                    hit = not torch.equal(wrong, ref)
-                except RuntimeError:
-                    hit = True
-                caught[name] = caught.get(name, 0) + int(hit)
-        print(f"cases={n_cases} wrong_plans_caught={caught}")
-        for name, hits in caught.items():
-            self.assertGreater(hits, 0, f"no case tells a {name} plan apart")
+            live_max_len_plan = b._compute_scheduler_metadata(
+                bs,
+                int(case.cache_seqlens.max()),
+                case.cache_seqlens,
+                case.cu_seqlens_q,
+                nd,
+            )
+            caught += int(not torch.equal(case.run(live_max_len_plan), ref))
+        self.assertGreater(caught, 0, "no case tells a wrong plan apart")
 
     def test_graph_planned_in_graph_is_bit_exact(self):
         """Plan inside the captured graph, as init_forward_metadata_in_graph

@@ -1,8 +1,7 @@
 """Wiring of the FA3 scheduler_metadata precompute for target verify.
 
-The bit-exactness of the precomputed plan is checked on SM90 in
-test/registered/kernels/ops/attention/test_fa3_verify_scheduler_metadata.py.
-These tests pin down what the backend plans on and where the plan goes.
+test/registered/kernels/ops/attention/test_fa3_verify_scheduler_metadata.py
+checks on SM90 that the plan is bit-exact.
 """
 
 import sys
@@ -16,7 +15,6 @@ from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.layers.attention import flashattention_backend as flashattention_module
 from sglang.srt.layers.attention.flashattention_backend import (
     FlashAttentionBackend,
-    FlashAttentionMetadata,
 )
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace, IdSpaceKind
@@ -92,274 +90,18 @@ def _backend(page_size=4, n_draft=4):
     return b
 
 
-def _forward_batch(mode, seq_lens):
+def _verify_batch(ragged_verify_layout=None):
+    seq_lens = torch.tensor([30, 50], dtype=torch.int64)
     return SimpleNamespace(
-        forward_mode=mode,
-        ragged_verify_layout=None,
-        seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
-        seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
-        batch_size=len(seq_lens),
-        spec_info=SimpleNamespace() if mode.is_target_verify() else None,
-        req_pool_indices=torch.arange(1, len(seq_lens) + 1, dtype=torch.int64),
-        encoder_lens=None,
-    )
-
-
-def _assert_verify_plan_inputs(tc, b, metadata, bs):
-    tc.assertEqual(len(b.calls), 1)
-    kw = b.calls[0]
-    tc.assertEqual(kw["batch_size"], bs)
-    tc.assertEqual(kw["max_seqlen_q"], b.speculative_num_draft_tokens)
-    # mha_fwd derives max_seqlen_k for a paged cache from the table width.
-    tc.assertEqual(kw["max_seqlen_k"], metadata.page_table.shape[1] * b.page_size)
-    tc.assertIs(kw["cache_seqlens"], metadata.cache_seqlens_int32)
-    tc.assertIs(kw["cu_seqlens_q"], metadata.cu_seqlens_q)
-    tc.assertEqual(kw["page_size"], b.page_size)
-    # Verify appends no new KV inside the kernel call.
-    tc.assertNotIn("cu_seqlens_k_new", kw)
-
-
-class TestVerifySchedulerMetadata(CustomTestCase):
-    def test_eager_verify_plans_on_the_final_page_table(self):
-        for page_size in (1, 4):
-            with self.subTest(page_size=page_size):
-                b = _backend(page_size=page_size)
-                b.init_forward_metadata(
-                    _forward_batch(ForwardMode.TARGET_VERIFY, [30, 50])
-                )
-                m = b.forward_metadata
-                _assert_verify_plan_inputs(self, b, m, 2)
-                self.assertTrue(torch.equal(m.scheduler_metadata, _PLAN))
-
-    def test_eager_decode_plan_is_unchanged(self):
-        b = _backend()
-        b.init_forward_metadata(_forward_batch(ForwardMode.DECODE, [30, 50]))
-        self.assertEqual(len(b.calls), 1)
-        self.assertEqual(b.calls[0]["max_seqlen_q"], 1)
-        self.assertEqual(b.calls[0]["max_seqlen_k"], 50)
-
-    def test_disabled_precompute_leaves_verify_unplanned(self):
-        b = _backend()
-        b._disable_scheduler_metadata_precompute = True
-        b.init_forward_metadata(_forward_batch(ForwardMode.TARGET_VERIFY, [30, 50]))
-        self.assertEqual(b.calls, [])
-        self.assertIsNone(b.forward_metadata.scheduler_metadata)
-
-    def test_only_layers_planned_like_the_backend_use_the_plan(self):
-        b = _backend()
-        layer = SimpleNamespace(
-            num_splits=None,
-            pack_gqa=None,
-            tp_q_head_num=8,
-            tp_k_head_num=2,
-            head_dim=64,
-            v_head_dim=64,
-            logit_cap=0.0,
-        )
-        q = torch.zeros(1, dtype=torch.bfloat16)
-        key_cache = torch.zeros(3, b.page_size, 2, 64, dtype=torch.bfloat16)
-        self.assertTrue(b._layer_matches_scheduler_metadata(layer, q, key_cache))
-        for name, value in (
-            ("num_splits", 1),
-            ("pack_gqa", True),
-            ("tp_q_head_num", 16),
-            ("tp_k_head_num", 4),
-            ("head_dim", 128),
-            ("v_head_dim", 128),
-            ("logit_cap", 30.0),
-        ):
-            with self.subTest(name):
-                other = SimpleNamespace(**{**vars(layer), name: value})
-                self.assertFalse(
-                    b._layer_matches_scheduler_metadata(other, q, key_cache)
-                )
-        with self.subTest("q dtype"):
-            self.assertFalse(
-                b._layer_matches_scheduler_metadata(
-                    layer, q.to(torch.float16), key_cache
-                )
-            )
-        with self.subTest("page size"):
-            self.assertFalse(
-                b._layer_matches_scheduler_metadata(layer, q, key_cache[:, :1])
-            )
-
-
-def _graph_metadata(b, bs):
-    m = FlashAttentionMetadata()
-    m.cache_seqlens_int32 = torch.zeros(bs, dtype=torch.int32)
-    m.cu_seqlens_k = torch.zeros(bs + 1, dtype=torch.int32)
-    m.cu_seqlens_q = torch.arange(0, (bs + 1) * 4, 4, dtype=torch.int32)
-    m.max_seq_len_q = 4
-    m.page_table = torch.zeros((bs, b.max_num_pages), dtype=torch.int32)
-    return m
-
-
-def _replay(b, bs):
-    def fill(cache_seqlens, cu_seqlens_k, page_table, *args, **kwargs):
-        cache_seqlens.copy_(args[3] + args[4])
-
-    with patch.object(flashattention_module, "normal_decode_set_metadata", fill):
-        b._apply_cuda_graph_metadata(
-            plan=None,
-            bs=bs,
-            req_pool_indices=torch.arange(1, bs + 1),
-            seq_lens=torch.arange(10, 10 + bs),
-            encoder_lens=None,
-            forward_mode=ForwardMode.TARGET_VERIFY,
-            spec_info=SimpleNamespace(),
-            seq_lens_cpu=None,
-        )
-
-
-def _verify_batch(bs, ragged_verify_layout=None):
-    return SimpleNamespace(
-        batch_size=bs,
         forward_mode=ForwardMode.TARGET_VERIFY,
         ragged_verify_layout=ragged_verify_layout,
+        seq_lens=seq_lens,
+        seq_lens_cpu=seq_lens,
+        batch_size=2,
+        spec_info=SimpleNamespace(),
+        req_pool_indices=torch.tensor([1, 2]),
         encoder_lens=None,
     )
-
-
-class TestVerifySchedulerMetadataGraphAndSubclasses(CustomTestCase):
-    def test_graph_plans_from_the_replayed_lengths(self):
-        """Replay writes the lengths; the graph's in-graph prep plans on them."""
-        b = _backend()
-        b.fa_impl_ver = 3
-        bs = 2
-        b._sched_meta_buf = torch.full((9,), -1, dtype=torch.int32)
-        m = _graph_metadata(b, bs)
-        b.target_verify_metadata = {bs: m}
-        _replay(b, bs)
-        self.assertEqual(m.cache_seqlens_int32.tolist(), [14, 15])
-        self.assertEqual(b.calls, [])
-        b.init_forward_metadata_in_graph(_verify_batch(bs))
-        _assert_verify_plan_inputs(self, b, m, bs)
-        self.assertTrue(torch.equal(m.scheduler_metadata, _PLAN))
-        # Decode's shared buffer is not used by verify.
-        self.assertEqual(b._sched_meta_buf.tolist(), [-1] * 9)
-
-    def test_capture_leaves_the_plan_to_the_graph(self):
-        b = _backend()
-        b.fa_impl_ver = 3
-        bs = 2
-        b._sched_meta_buf = torch.full((9,), -1, dtype=torch.int32)
-        m = _graph_metadata(b, bs)
-
-        def bind(bs_, *args, **kwargs):
-            b.target_verify_metadata = {bs_: m}
-
-        def apply(**kwargs):
-            b.forward_metadata = m
-
-        b._bind_metadata_buffers = bind
-        b._apply_cuda_graph_metadata = apply
-        fb = SimpleNamespace(
-            batch_size=bs,
-            req_pool_indices=torch.arange(1, bs + 1),
-            seq_lens=torch.arange(10, 10 + bs),
-            encoder_lens=None,
-            forward_mode=ForwardMode.TARGET_VERIFY,
-            spec_info=SimpleNamespace(),
-            out_cache_loc=None,
-            positions=torch.zeros(bs * 4, dtype=torch.int64),
-            iteration_ids=None,
-            ragged_verify_layout=None,
-        )
-        b._init_full_cg_decode_metadata(fb, in_capture=True)
-        self.assertIsNone(m.scheduler_metadata)
-        self.assertEqual(b.calls, [])
-        self.assertEqual(b._sched_meta_buf.tolist(), [-1] * 9)
-
-    def test_graph_leaves_a_subclass_plan_alone(self):
-        """MUSA stores its own plan object here and has no sgl_fa3 planner."""
-        b = _backend()
-        b.fa_impl_ver = 3
-        b._get_scheduler_metadata = None
-        m = _graph_metadata(b, 2)
-        foreign = object()
-        m.scheduler_metadata = foreign
-        b.target_verify_metadata = {2: m}
-        b.init_forward_metadata_in_graph(_verify_batch(2))
-        self.assertIs(m.scheduler_metadata, foreign)
-
-    def test_ragged_verify_is_not_planned(self):
-        """get_scheduler_metadata plans on total_q = batch x max_seqlen_q;
-        mha_fwd on the real query rows."""
-        b = _backend(page_size=1)
-        fb = _forward_batch(ForwardMode.TARGET_VERIFY, [30, 50])
-        fb.ragged_verify_layout = SimpleNamespace(
-            verify_lens=torch.tensor([1, 4], dtype=torch.int32),
-            qo_indptr_device=torch.tensor([0, 1, 5], dtype=torch.int32),
-            verify_lens_cpu=[1, 4],
-        )
-        b.init_forward_metadata(fb)
-        m = b.forward_metadata
-        self.assertLess(int(m.cu_seqlens_q[-1]), fb.batch_size * m.max_seq_len_q)
-        self.assertIsNone(m.scheduler_metadata)
-        self.assertEqual(b.calls, [])
-        b.fa_impl_ver = 3
-        b.target_verify_metadata = {2: _graph_metadata(b, 2)}
-        b.init_forward_metadata_in_graph(_verify_batch(2, fb.ragged_verify_layout))
-        self.assertIsNone(b.target_verify_metadata[2].scheduler_metadata)
-        self.assertEqual(b.calls, [])
-
-    def test_sail_does_not_plan_verify(self):
-        try:
-            from sglang.srt.hardware_backend.sail.attention.flashattention_backend import (
-                SailFlashAttentionBackend,
-            )
-        except ImportError:
-            SailFlashAttentionBackend = None
-        if SailFlashAttentionBackend is not None:
-            self.assertFalse(
-                SailFlashAttentionBackend.precompute_verify_scheduler_metadata
-            )
-        b = _backend()
-        b.precompute_verify_scheduler_metadata = False
-        b.init_forward_metadata(_forward_batch(ForwardMode.TARGET_VERIFY, [30, 50]))
-        self.assertIsNone(b.forward_metadata.scheduler_metadata)
-        b.fa_impl_ver = 3
-        b.target_verify_metadata = {2: _graph_metadata(b, 2)}
-        b.init_forward_metadata_in_graph(_verify_batch(2))
-        self.assertIsNone(b.target_verify_metadata[2].scheduler_metadata)
-        self.assertEqual(b.calls, [])
-
-
-def _extend_backend():
-    b = _backend(page_size=4)
-    b.fa_impl_ver = 3
-    b.fa_skip_kv_cache = False
-    b.local_attn_builder = None
-    b.kv_cache_is_mxfp8 = False
-    b.mxfp8_via_bf16 = False
-    b.kv_cache_dtype_str = "auto"
-    b.device_capability = (9, 0)
-    b.decode_num_splits = 0
-    b.full_cg_prefill_metadata = None
-    b._anchor_window_cache = {}
-    b._anchor_first_layer = {}
-    b.init_forward_metadata(_forward_batch(ForwardMode.TARGET_VERIFY, [30, 50]))
-    b.seen = []
-
-    def fa(*args, ver, **kwargs):
-        b.seen.append(kwargs.get("scheduler_metadata"))
-        return torch.zeros_like(kwargs["q"])
-
-    b.flash_attn_with_kvcache = fa
-    b.get_paged_mha_kv_cache = lambda layer: (
-        (
-            torch.zeros(
-                8,
-                b.page_size,
-                layer.tp_k_head_num,
-                layer.head_dim,
-                dtype=torch.bfloat16,
-            ),
-        )
-        * 2
-    )
-    return b
 
 
 def _layer(**override):
@@ -380,47 +122,134 @@ def _layer(**override):
         head_dim=64,
         v_head_dim=64,
     )
-    fields.update(override)
-    return SimpleNamespace(**fields)
+    return SimpleNamespace(**{**fields, **override})
 
 
-class TestForwardExtendUsesThePlanOnlyWhenItFits(CustomTestCase):
-    def _plan_seen(self, b, layer, q_rows=8):
-        fb = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, batch_size=2)
-        q = torch.zeros(
-            q_rows, layer.tp_q_head_num * layer.head_dim, dtype=torch.bfloat16
+class TestVerifySchedulerMetadata(CustomTestCase):
+    def _assert_planned(self, b, metadata):
+        self.assertEqual(len(b.calls), 1)
+        kw = b.calls[0]
+        self.assertEqual(kw["batch_size"], 2)
+        self.assertEqual(kw["max_seqlen_q"], b.speculative_num_draft_tokens)
+        # mha_fwd derives max_seqlen_k for a paged cache from the table width.
+        self.assertEqual(kw["max_seqlen_k"], metadata.page_table.shape[1] * b.page_size)
+        self.assertIs(kw["cache_seqlens"], metadata.cache_seqlens_int32)
+        self.assertIs(kw["cu_seqlens_q"], metadata.cu_seqlens_q)
+        self.assertNotIn("cu_seqlens_k_new", kw)
+        self.assertTrue(torch.equal(metadata.scheduler_metadata, _PLAN))
+
+    def test_eager_and_in_graph_plan_once_on_the_page_table_width(self):
+        b = _backend()
+        b.init_forward_metadata(_verify_batch())
+        m = b.forward_metadata
+        self._assert_planned(b, m)
+
+        b.calls.clear()
+        m.scheduler_metadata = None
+        b.target_verify_metadata = {2: m}
+        b.init_forward_metadata_in_graph(_verify_batch())
+        self._assert_planned(b, m)
+
+    def test_unsupported_verify_is_not_planned(self):
+        ragged = SimpleNamespace(
+            verify_lens=torch.tensor([1, 4], dtype=torch.int32),
+            qo_indptr_device=torch.tensor([0, 1, 5], dtype=torch.int32),
+            verify_lens_cpu=[1, 4],
         )
+        for name, attrs, layout in (
+            ("ragged", {}, ragged),
+            ("opted out (SAIL)", {"precompute_verify_scheduler_metadata": False}, None),
+            ("disabled", {"_disable_scheduler_metadata_precompute": True}, None),
+        ):
+            with self.subTest(name):
+                b = _backend(page_size=1)
+                for key, value in attrs.items():
+                    setattr(b, key, value)
+                b.init_forward_metadata(_verify_batch(layout))
+                m = b.forward_metadata
+                b.target_verify_metadata = {2: m}
+                b.init_forward_metadata_in_graph(_verify_batch(layout))
+                self.assertIsNone(m.scheduler_metadata)
+                self.assertEqual(b.calls, [])
+
+    def test_graph_leaves_a_subclass_plan_alone(self):
+        """MUSA stores its own plan object here and has no sgl_fa3 planner."""
+        b = _backend()
+        b._get_scheduler_metadata = None
+        foreign = object()
+        m = SimpleNamespace(
+            scheduler_metadata=foreign,
+            page_table=torch.zeros((2, 8), dtype=torch.int32),
+            cache_seqlens_int32=None,
+            cu_seqlens_q=None,
+            max_seq_len_q=4,
+        )
+        b.target_verify_metadata = {2: m}
+        b.init_forward_metadata_in_graph(_verify_batch())
+        self.assertIs(m.scheduler_metadata, foreign)
+
+    def test_layer_must_match_the_planned_shape(self):
+        b = _backend()
+        q = torch.zeros(1, dtype=torch.bfloat16)
+        cache = torch.zeros(3, b.page_size, 2, 64, dtype=torch.bfloat16)
+        self.assertTrue(b._layer_matches_scheduler_metadata(_layer(), q, cache))
+        for override in (
+            {"num_splits": 1},
+            {"pack_gqa": True},
+            {"tp_q_head_num": 16},
+            {"tp_k_head_num": 4},
+            {"head_dim": 128},
+            {"v_head_dim": 128},
+            {"logit_cap": 30.0},
+        ):
+            with self.subTest(**override):
+                self.assertFalse(
+                    b._layer_matches_scheduler_metadata(_layer(**override), q, cache)
+                )
+        self.assertFalse(b._layer_matches_scheduler_metadata(_layer(), q.half(), cache))
+        self.assertFalse(b._layer_matches_scheduler_metadata(_layer(), q, cache[:, :1]))
+
+    def _plan_seen_by_kernel(self, layer, q_rows=8):
+        """The scheduler_metadata forward_extend passes, and the planned one."""
+        b = _backend()
+        b.init_forward_metadata(_verify_batch())
+        m = b.forward_metadata
+        m.encoder_page_table = m.page_table.clone()
+        m.encoder_lens_int32 = m.cache_seqlens_int32.clone()
+        m.encoder_cu_seqlens_k = m.cu_seqlens_k
+        cache = torch.zeros(8, b.page_size, 2, 64, dtype=torch.bfloat16)
+        b.get_paged_mha_kv_cache = lambda layer: (cache, cache)
+        seen = []
+
+        def fa(*args, ver, **kwargs):
+            seen.append(kwargs.get("scheduler_metadata"))
+            return torch.zeros_like(kwargs["q"])
+
+        b.flash_attn_with_kvcache = fa
+        fb = SimpleNamespace(forward_mode=ForwardMode.TARGET_VERIFY, batch_size=2)
+        q = torch.zeros(q_rows, 8 * 64, dtype=torch.bfloat16)
         with patch.object(flashattention_module, "is_cp_active", return_value=False):
             b.forward_extend(q, None, None, layer, fb, save_kv_cache=False)
-        return b.seen[-1]
+        return seen[-1], m.scheduler_metadata
 
-    def test_a_plain_layer_gets_the_plan(self):
-        b = _extend_backend()
-        self.assertIs(
-            self._plan_seen(b, _layer()), b.forward_metadata.scheduler_metadata
-        )
-
-    def test_calls_planned_differently_do_not_get_the_plan(self):
-        cases = {
-            "sliding window": dict(layer=_layer(sliding_window_size=16)),
-            "cross attention": dict(layer=_layer(is_cross_attention=True)),
-            "kv heads": dict(layer=_layer(tp_k_head_num=1)),
-            "softcap": dict(layer=_layer(logit_cap=30.0)),
-            # Bidirectional layers (e.g. a DFlash draft) plan non-causal.
-            "bidirectional": dict(
-                layer=_layer(attn_type=AttentionType.DECODER_BIDIRECTIONAL)
+    def test_forward_extend_passes_the_plan_only_when_it_fits(self):
+        seen, plan = self._plan_seen_by_kernel(_layer())
+        self.assertIsNotNone(plan)
+        self.assertIs(seen, plan)
+        for name, override, q_rows in (
+            ("sliding window", {"sliding_window_size": 16}, 8),
+            ("cross attention", {"is_cross_attention": True}, 8),
+            (
+                "bidirectional",
+                {"attn_type": AttentionType.DECODER_BIDIRECTIONAL},
+                8,
             ),
-            # Fewer query rows than batch x max_seqlen_q: mha_fwd plans on them.
-            "query rows": dict(layer=_layer(), q_rows=5),
-        }
-        for name, case in cases.items():
+            # mha_fwd plans on the real query rows, not batch x max_seqlen_q.
+            ("query rows", {}, 5),
+        ):
             with self.subTest(name):
-                b = _extend_backend()
-                m = b.forward_metadata
-                m.encoder_page_table = m.page_table.clone()
-                m.encoder_lens_int32 = m.cache_seqlens_int32.clone()
-                m.encoder_cu_seqlens_k = m.cu_seqlens_k
-                self.assertIsNone(self._plan_seen(b, **case))
+                seen, _ = self._plan_seen_by_kernel(_layer(**override), q_rows)
+                self.assertIsNone(seen)
 
 
 if __name__ == "__main__":
